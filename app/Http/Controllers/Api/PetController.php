@@ -525,11 +525,13 @@ class PetController extends Controller
             if ($auth = $this->denyWithoutPermission(request(), 'pets.view')) {
                 return $auth;
             }
-            $pets = Pet::where('client_id', $clientId)
-                      ->orWhereHas('owners', fn ($query) => $query->where('clients.id', $clientId))
-                      ->where('fallecido', false)
-                      ->with(['vaccineRecords', 'owners'])
-                      ->get();
+            $pets = Pet::where(function ($query) use ($clientId) {
+                $query->where('client_id', $clientId)
+                    ->orWhereHas('owners', fn ($q) => $q->where('clients.id', $clientId));
+            })
+                ->where('fallecido', false)
+                ->with(['vaccineRecords', 'owners'])
+                ->get();
 
             return response()->json([
                 'success' => true,
@@ -685,10 +687,17 @@ class PetController extends Controller
             if ($auth = $this->denyWithoutPermission($request, 'pets.view')) {
                 return $auth;
             }
+            // Verificar que la mascota pertenece a la empresa actual (CompanyScope)
+            $pet = Pet::findOrFail($id);
             $perPage = max(1, min((int) $request->input('per_page', 25), 100));
             $logs = AuditLog::with('user:id,name,email')
-                ->where(function ($q) use ($id) { $q->where('model_type', Pet::class)->where('model_id', $id); })
-                ->orWhere(function ($q) use ($id) { $q->where('model_type', 'Pet')->where('model_id', $id); })
+                ->where(function ($outer) use ($pet) {
+                    $outer->where(function ($q) use ($pet) {
+                        $q->where('model_type', Pet::class)->where('model_id', $pet->id);
+                    })->orWhere(function ($q) use ($pet) {
+                        $q->where('model_type', 'Pet')->where('model_id', $pet->id);
+                    });
+                })
                 ->orderByDesc('created_at')
                 ->paginate($perPage);
             return response()->json([

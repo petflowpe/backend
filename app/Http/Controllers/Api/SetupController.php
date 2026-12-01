@@ -20,6 +20,13 @@ class SetupController extends Controller
      */
     public function setup(Request $request)
     {
+        if (!$request->user() || !$request->user()->hasRole('super_admin')) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Solo un super administrador puede ejecutar el setup completo del sistema.',
+            ], 403);
+        }
+
         // Verificar que las migraciones estén ejecutadas
         if ($this->checkMigrationsPending()) {
             return response()->json([
@@ -181,9 +188,25 @@ class SetupController extends Controller
             $company = Company::first();
             $migracionesPendientes = $this->checkMigrationsPending();
             $ubigeosCargados = DB::table('ubi_regiones')->exists() && DB::table('ubi_regiones')->count() > 0;
-            
+            $dbConnected = $this->checkDatabaseConnection();
+            $ready = $dbConnected
+                && !$migracionesPendientes
+                && $ubigeosCargados
+                && Company::count() > 0
+                && !empty(config('app.key'));
+
+            // En producción no exponer métricas internas, rutas ni estado de certificados sin autenticación.
+            if (app()->environment('production')) {
+                return response()->json([
+                    'system_status' => [
+                        'database_connected' => $dbConnected,
+                        'ready_for_use' => $ready,
+                    ],
+                ]);
+            }
+
             $status = [
-                'database_connected' => $this->checkDatabaseConnection(),
+                'database_connected' => $dbConnected,
                 'migrations_pending' => $migracionesPendientes,
                 'seeders_executed' => $ubigeosCargados,
                 'companies_count' => Company::count(),
@@ -195,26 +218,15 @@ class SetupController extends Controller
                 'app_key_set' => !empty(config('app.key')),
                 'certificate_exists' => $company ? app(CompanyCertificateService::class)->exists($company) : false,
                 'logo_exists' => $company ? !empty($company->logo_path) : false,
-
-                // Estado de configuración paso a paso
+                'debug' => config('app.debug'),
                 'setup_progress' => [
                     'step_1_migrations' => !$migracionesPendientes,
                     'step_2_seeders' => $ubigeosCargados,
                     'step_3_company' => Company::count() > 0,
                     'step_4_ready' => !$migracionesPendientes && $ubigeosCargados && Company::count() > 0
-                ]
+                ],
+                'ready_for_use' => $ready,
             ];
-
-            // No filtrar debug/key fuera de producción (útil en staging).
-            if (! app()->environment('production')) {
-                $status['debug'] = config('app.debug');
-            }
-
-            $status['ready_for_use'] = $status['database_connected'] && 
-                                      !$status['migrations_pending'] &&
-                                      $status['seeders_executed'] &&
-                                      $status['companies_count'] > 0 &&
-                                      $status['app_key_set'];
 
             return response()->json([
                 'system_status' => $status
@@ -244,9 +256,16 @@ class SetupController extends Controller
         try {
             $company = Company::findOrFail($request->company_id);
 
-            // Verificar permisos
-            if (!$request->user()->hasRole('super_admin') && 
-                $request->user()->company_id !== $company->id) {
+            // Verificar permisos y pertenencia a la empresa
+            $user = $request->user();
+            $canConfigure = $user && (
+                $user->hasRole('super_admin')
+                || (
+                    (int) $user->company_id === (int) $company->id
+                    && $user->hasAnyPermission(['company.manage', 'companies.manage', 'companies.config', 'config.update', 'system.manage'])
+                )
+            );
+            if (!$canConfigure) {
                 return response()->json([
                     'message' => 'No tienes permisos para configurar esta empresa',
                     'status' => 'error'

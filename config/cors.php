@@ -1,5 +1,34 @@
 <?php
 
+$isProduction = env('APP_ENV', 'production') === 'production';
+
+$extraOrigins = array_values(array_filter(array_map(
+    static fn (string $origin): string => trim($origin),
+    explode(',', (string) env('CORS_ALLOWED_ORIGINS', ''))
+)));
+
+$frontendUrl = trim((string) env('FRONTEND_URL', ''));
+if ($frontendUrl !== '') {
+    $extraOrigins[] = rtrim($frontendUrl, '/');
+}
+
+$productionOrigins = [
+    'https://frontend-grooming-new.vercel.app',
+    'https://petflow.com',
+    'https://www.petflow.com',
+    'https://api.petflow.com',
+    'https://srv1197160.hstgr.cloud',
+];
+
+$localOrigins = [
+    'http://localhost:3000',
+    'http://localhost:5173',
+    'http://localhost:8000',
+    'http://127.0.0.1:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:8000',
+];
+
 return [
 
     /*
@@ -7,38 +36,23 @@ return [
     | Cross-Origin Resource Sharing (CORS) Configuration
     |--------------------------------------------------------------------------
     |
-    | Permite que el frontend (Vercel, localhost) llame al API con Bearer token.
-    | Sin "Authorization" en allowed_headers, el navegador no envía el token
-    | y las rutas protegidas devuelven 401 Unauthenticated.
+    | En producción solo se permiten orígenes explícitos (configurables vía
+    | CORS_ALLOWED_ORIGINS / FRONTEND_URL en .env), sin wildcards *.vercel.app
+    | ni orígenes localhost/HTTP.
     |
     */
 
     'paths' => ['api/*'],
 
-    'allowed_methods' => ['*'],
+    'allowed_methods' => ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
 
-    'allowed_origins' => [
-        'http://localhost:3000',
-        'http://localhost:5173',
-        'http://localhost:8000',
-        'http://127.0.0.1:3000',
-        'http://127.0.0.1:5173',
-        'http://127.0.0.1:8000',
-        'https://frontend-grooming-new.vercel.app',
-        // Producción PetFlow
-        'https://petflow.com',
-        'https://www.petflow.com',
-        'https://api.petflow.com',
-        'https://srv1197160.hstgr.cloud',
-        'http://srv1197160.hstgr.cloud',
-        // Añade aquí tu dominio de Vercel si usas uno personalizado, ej:
-        // 'https://tu-dominio.vercel.app',
-    ],
+    'allowed_origins' => array_values(array_unique(array_merge(
+        $productionOrigins,
+        $extraOrigins,
+        $isProduction ? [] : $localOrigins
+    ))),
 
-    'allowed_origins_patterns' => [
-        // Permitir cualquier subdominio de vercel.app
-        '#^https://[a-z0-9-]+\.vercel\.app$#',
-        // Desarrollo local: permitir cualquier puerto en localhost/127.0.0.1 (Vite puede usar 3000, 3003, 5173, etc.)
+    'allowed_origins_patterns' => $isProduction ? [] : [
         '#^http://localhost:\d+$#',
         '#^http://127\.0\.0\.1:\d+$#',
     ],
@@ -56,7 +70,7 @@ return [
 
     'exposed_headers' => [],
 
-    'max_age' => 0,
+    'max_age' => 600,
 
     'supports_credentials' => true,
 

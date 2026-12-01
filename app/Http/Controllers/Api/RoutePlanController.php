@@ -11,6 +11,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\Rule;
 use Exception;
 
 class RoutePlanController extends Controller
@@ -283,10 +284,15 @@ class RoutePlanController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        $companyId = $this->resolveCompanyId($request);
+        if (!$companyId) {
+            return response()->json(['message' => 'company_id es requerido o el usuario debe tener empresa asignada.'], 422);
+        }
+
         $validated = $request->validate([
             'company_id' => 'nullable|integer|exists:companies,id',
-            'zone_id' => 'nullable|integer|exists:zones,id',
-            'vehicle_id' => 'nullable|integer|exists:vehicles,id',
+            'zone_id' => ['nullable', 'integer', Rule::exists('zones', 'id')->where('company_id', $companyId)],
+            'vehicle_id' => ['nullable', 'integer', Rule::exists('vehicles', 'id')->where('company_id', $companyId)],
             'name' => 'required|string|max:255',
             'date' => 'required|date',
             'start_time' => 'nullable|string',
@@ -294,50 +300,59 @@ class RoutePlanController extends Controller
             'status' => 'nullable|string|in:planned,in_progress,completed,cancelled',
             'auto_optimize' => 'boolean',
             'stops' => 'nullable|array',
-            'stops.*.client_id' => 'required_with:stops|integer|exists:clients,id',
-            'stops.*.appointment_id' => 'nullable|integer|exists:appointments,id',
+            'stops.*.client_id' => ['required_with:stops', 'integer', Rule::exists('clients', 'id')->where('company_id', $companyId)],
+            'stops.*.appointment_id' => ['nullable', 'integer', Rule::exists('appointments', 'id')->where('company_id', $companyId)],
             'stops.*.order' => 'nullable|integer|min:0',
         ]);
-        $companyId = $this->resolveCompanyId($request);
-        if (!$companyId) {
-            return response()->json(['message' => 'company_id es requerido o el usuario debe tener empresa asignada.'], 422);
-        }
-        $route = RouteModel::create([
-            'company_id' => $companyId,
-            'zone_id' => $validated['zone_id'] ?? null,
-            'vehicle_id' => $validated['vehicle_id'] ?? null,
-            'name' => $validated['name'],
-            'date' => $validated['date'],
-            'start_time' => $validated['start_time'] ?? null,
-            'end_time' => $validated['end_time'] ?? null,
-            'status' => $validated['status'] ?? 'planned',
-            'auto_optimize' => $validated['auto_optimize'] ?? true,
-        ]);
-        if (!empty($validated['stops'])) {
-            foreach ($validated['stops'] as $i => $stop) {
-                RouteStop::create([
-                    'route_id' => $route->id,
-                    'client_id' => $stop['client_id'],
-                    'appointment_id' => $stop['appointment_id'] ?? null,
-                    'order' => $stop['order'] ?? $i,
-                ]);
+
+        $route = DB::transaction(function () use ($companyId, $validated) {
+            $route = RouteModel::create([
+                'company_id' => $companyId,
+                'zone_id' => $validated['zone_id'] ?? null,
+                'vehicle_id' => $validated['vehicle_id'] ?? null,
+                'name' => $validated['name'],
+                'date' => $validated['date'],
+                'start_time' => $validated['start_time'] ?? null,
+                'end_time' => $validated['end_time'] ?? null,
+                'status' => $validated['status'] ?? 'planned',
+                'auto_optimize' => $validated['auto_optimize'] ?? true,
+            ]);
+            if (!empty($validated['stops'])) {
+                foreach ($validated['stops'] as $i => $stop) {
+                    RouteStop::create([
+                        'route_id' => $route->id,
+                        'client_id' => $stop['client_id'],
+                        'appointment_id' => $stop['appointment_id'] ?? null,
+                        'order' => $stop['order'] ?? $i,
+                    ]);
+                }
             }
-        }
+
+            return $route;
+        });
+
         $route->load(['zone', 'vehicle', 'stops.client', 'stops.appointment']);
         return response()->json(['success' => true, 'data' => $route], 201);
     }
 
-    public function show(RouteModel $route): JsonResponse
+    public function show(Request $request, RouteModel $route): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $route->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta ruta.'], 403);
+        }
         $route->load(['zone', 'vehicle', 'stops.client', 'stops.appointment.pet']);
         return response()->json(['success' => true, 'data' => $route]);
     }
 
     public function update(Request $request, RouteModel $route): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $route->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta ruta.'], 403);
+        }
+        $companyId = (int) $route->company_id;
         $validated = $request->validate([
-            'zone_id' => 'nullable|integer|exists:zones,id',
-            'vehicle_id' => 'nullable|integer|exists:vehicles,id',
+            'zone_id' => ['nullable', 'integer', Rule::exists('zones', 'id')->where('company_id', $companyId)],
+            'vehicle_id' => ['nullable', 'integer', Rule::exists('vehicles', 'id')->where('company_id', $companyId)],
             'name' => 'sometimes|string|max:255',
             'date' => 'sometimes|date',
             'start_time' => 'nullable|string',
@@ -345,39 +360,48 @@ class RoutePlanController extends Controller
             'status' => 'nullable|string|in:planned,in_progress,completed,cancelled',
             'auto_optimize' => 'boolean',
             'stops' => 'nullable|array',
-            'stops.*.client_id' => 'required_with:stops|integer|exists:clients,id',
-            'stops.*.appointment_id' => 'nullable|integer|exists:appointments,id',
+            'stops.*.client_id' => ['required_with:stops', 'integer', Rule::exists('clients', 'id')->where('company_id', $companyId)],
+            'stops.*.appointment_id' => ['nullable', 'integer', Rule::exists('appointments', 'id')->where('company_id', $companyId)],
             'stops.*.order' => 'nullable|integer|min:0',
         ]);
-        $route->update(array_filter([
-            'zone_id' => $validated['zone_id'] ?? null,
-            'vehicle_id' => $validated['vehicle_id'] ?? null,
-            'name' => $validated['name'] ?? null,
-            'date' => $validated['date'] ?? null,
-            'start_time' => $validated['start_time'] ?? null,
-            'end_time' => $validated['end_time'] ?? null,
-            'status' => $validated['status'] ?? null,
-            'auto_optimize' => $validated['auto_optimize'] ?? null,
-        ], fn ($v) => $v !== null));
-        if (array_key_exists('stops', $validated)) {
-            $route->stops()->delete();
-            foreach ($validated['stops'] ?? [] as $i => $stop) {
-                RouteStop::create([
-                    'route_id' => $route->id,
-                    'client_id' => $stop['client_id'],
-                    'appointment_id' => $stop['appointment_id'] ?? null,
-                    'order' => $stop['order'] ?? $i,
-                ]);
+
+        DB::transaction(function () use ($route, $validated) {
+            $route->update(array_filter([
+                'zone_id' => $validated['zone_id'] ?? null,
+                'vehicle_id' => $validated['vehicle_id'] ?? null,
+                'name' => $validated['name'] ?? null,
+                'date' => $validated['date'] ?? null,
+                'start_time' => $validated['start_time'] ?? null,
+                'end_time' => $validated['end_time'] ?? null,
+                'status' => $validated['status'] ?? null,
+                'auto_optimize' => $validated['auto_optimize'] ?? null,
+            ], fn ($v) => $v !== null));
+            if (array_key_exists('stops', $validated)) {
+                $route->stops()->delete();
+                foreach ($validated['stops'] ?? [] as $i => $stop) {
+                    RouteStop::create([
+                        'route_id' => $route->id,
+                        'client_id' => $stop['client_id'],
+                        'appointment_id' => $stop['appointment_id'] ?? null,
+                        'order' => $stop['order'] ?? $i,
+                    ]);
+                }
             }
-        }
+        });
+
         $route->load(['zone', 'vehicle', 'stops.client', 'stops.appointment.pet']);
         return response()->json(['success' => true, 'data' => $route]);
     }
 
-    public function destroy(RouteModel $route): JsonResponse
+    public function destroy(Request $request, RouteModel $route): JsonResponse
     {
-        $route->stops()->delete();
-        $route->delete();
+        if (! $request->user()?->canAccessCompany((int) $route->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta ruta.'], 403);
+        }
+        DB::transaction(function () use ($route) {
+            $route->stops()->delete();
+            $route->delete();
+        });
         return response()->json(['success' => true, 'message' => 'Ruta eliminada']);
     }
 }

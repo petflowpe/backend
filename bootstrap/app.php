@@ -19,6 +19,13 @@ return Application::configure(basePath: dirname(__DIR__))
             'permission' => \App\Http\Middleware\RequirePermission::class,
         ]);
 
+        // Asegurar que el alcance de empresa (CompanyScope / X-Company-Id) se resuelva
+        // SIEMPRE antes de SubstituteBindings (route-model binding).
+        $middleware->prependToPriorityList(
+            \Illuminate\Routing\Middleware\SubstituteBindings::class,
+            \App\Http\Middleware\EnsureUserCompanyScope::class
+        );
+
         // API sin sesión web: no redirigir a route('login') (no existe en esta app)
         $middleware->redirectGuestsTo(function (Request $request) {
             if ($request->is('api/*') || $request->expectsJson()) {

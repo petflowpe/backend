@@ -46,20 +46,71 @@ class CompanyConfigController extends Controller
         }
     }
 
+    private const VALID_SECTIONS = [
+        'tax_settings',
+        'invoice_settings',
+        'gre_settings',
+        'document_settings',
+        'calendar_settings',
+        'portal_settings',
+        'business_settings',
+        'system_settings',
+        'security_settings',
+        'templates',
+        'integrations',
+        'google_maps',
+        'staff_catalogs',
+        'accounting_settings',
+        'notification_settings',
+    ];
+
+    private function maskSecret(?string $value): string
+    {
+        if (!$value || strlen($value) <= 4) {
+            return $value ? '••••••••' : '';
+        }
+        return '••••••••' . substr($value, -4);
+    }
+
+    private function maskIntegrationsForOutput(array $config): array
+    {
+        $masked = $config;
+        if (!empty($masked['stripe']['secretKey'])) {
+            $masked['stripe']['secretKey'] = $this->maskSecret((string) $masked['stripe']['secretKey']);
+        }
+        if (!empty($masked['mailgun']['apiKey'])) {
+            $masked['mailgun']['apiKey'] = $this->maskSecret((string) $masked['mailgun']['apiKey']);
+        }
+        if (!empty($masked['twilio']['authToken'])) {
+            $masked['twilio']['authToken'] = $this->maskSecret((string) $masked['twilio']['authToken']);
+        }
+        return $masked;
+    }
+
+    private function mergeIntegrationsPreservingSecrets(array $existing, array $incoming): array
+    {
+        $merged = array_replace_recursive($existing, $incoming);
+        $secretPaths = [
+            ['stripe', 'secretKey'],
+            ['mailgun', 'apiKey'],
+            ['twilio', 'authToken'],
+        ];
+        foreach ($secretPaths as [$group, $field]) {
+            $val = (string) ($incoming[$group][$field] ?? '');
+            if ($val !== '' && str_starts_with($val, '••••') && !empty($existing[$group][$field])) {
+                $merged[$group][$field] = $existing[$group][$field];
+            }
+        }
+        return $merged;
+    }
+
     /**
      * Obtener configuración de una sección específica
      */
     public function getSection(Request $request, $companyId, $section): JsonResponse
     {
         try {
-            $validSections = [
-                'tax_settings',
-                'invoice_settings',
-                'gre_settings',
-                'document_settings',
-                'calendar_settings',
-                'portal_settings',
-            ];
+            $validSections = self::VALID_SECTIONS;
             
             if (!in_array($section, $validSections)) {
                 return response()->json([
@@ -74,6 +125,10 @@ class CompanyConfigController extends Controller
             $config = $section === 'calendar_settings'
                 ? $company->getCalendarConfig()
                 : $company->getConfig($section, null, null, []);
+
+            if ($section === 'integrations' && is_array($config)) {
+                $config = $this->maskIntegrationsForOutput($config);
+            }
             
             return response()->json([
                 'success' => true,
@@ -100,14 +155,7 @@ class CompanyConfigController extends Controller
     public function updateSection(Request $request, $companyId, $section): JsonResponse
     {
         try {
-            $validSections = [
-                'tax_settings',
-                'invoice_settings',
-                'gre_settings',
-                'document_settings',
-                'calendar_settings',
-                'portal_settings',
-            ];
+            $validSections = self::VALID_SECTIONS;
             
             if (!in_array($section, $validSections)) {
                 return response()->json([
@@ -154,6 +202,10 @@ class CompanyConfigController extends Controller
                 $existing = $company->getConfig($section, null, null, []);
                 $dataToSave = array_merge(is_array($existing) ? $existing : [], $validatedData);
             }
+            if ($section === 'integrations' && is_array($validatedData)) {
+                $existing = $company->getConfig($section, null, null, []);
+                $dataToSave = $this->mergeIntegrationsPreservingSecrets(is_array($existing) ? $existing : [], $validatedData);
+            }
 
             // Actualizar configuración
             $updated = $this->configService->updateConfiguration($company, $section, $dataToSave);
@@ -162,6 +214,9 @@ class CompanyConfigController extends Controller
                 $newConfig = $section === 'calendar_settings'
                     ? $company->fresh()->getCalendarConfig()
                     : $company->fresh()->getConfig($section, null, null, []);
+                if ($section === 'integrations' && is_array($newConfig)) {
+                    $newConfig = $this->maskIntegrationsForOutput($newConfig);
+                }
                 
                 return response()->json([
                     'success' => true,

@@ -500,6 +500,8 @@ class ClientController extends Controller
      */
     public function activate(Client $client): JsonResponse
     {
+        $this->authorize('update', $client);
+
         try {
             $client->update(['activo' => true]);
 
@@ -531,8 +533,15 @@ class ClientController extends Controller
     /**
      * Obtener clientes de una empresa específica
      */
-    public function getByCompany(Company $company): JsonResponse
+    public function getByCompany(Request $request, Company $company): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $company->id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'No tienes permisos para acceder a los clientes de esta empresa.',
+            ], 403);
+        }
+
         try {
             $clients = $company->clients()
                              ->select([

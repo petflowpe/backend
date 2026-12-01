@@ -234,6 +234,73 @@ class AppointmentController extends Controller
             }
             $data['address'] = $data['address'] ?? '';
 
+            // 0. Validar pertenencia multi-tenant de cliente/mascota/vehículo y bloqueos por etiquetas
+            $companyId = (int) $data['company_id'];
+            $clientBelongs = \App\Models\Client::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->where('id', (int) $data['client_id'])
+                ->exists();
+            if (! $clientBelongs) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'El cliente seleccionado no pertenece a esta empresa.',
+                ], 422);
+            }
+
+            $petCheck = Pet::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->find($data['pet_id']);
+            if (! $petCheck) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'La mascota seleccionada no pertenece a esta empresa.',
+                ], 422);
+            }
+
+            if (! empty($data['vehicle_id'])) {
+                $vehicleBelongs = \App\Models\Vehicle::withoutGlobalScopes()
+                    ->where('company_id', $companyId)
+                    ->where('id', (int) $data['vehicle_id'])
+                    ->exists();
+                if (! $vehicleBelongs) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'El vehículo seleccionado no pertenece a esta empresa.',
+                    ], 422);
+                }
+            }
+
+            if ((bool) $petCheck->fallecido) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'No se puede agendar: la mascota está marcada como fallecida.',
+                ], 422);
+            }
+            $blockingTag = \App\Models\EntityTagAssignment::withoutGlobalScopes()
+                ->join('entity_tags', 'entity_tags.id', '=', 'entity_tag_assignments.entity_tag_id')
+                ->where('entity_tag_assignments.company_id', (int) $data['company_id'])
+                ->where('entity_tags.behavior', 'block_booking')
+                ->where(function ($q) use ($data) {
+                    $q->where(function ($sub) use ($data) {
+                        $sub->where('entity_tag_assignments.entity_type', 'client')
+                            ->where('entity_tag_assignments.entity_id', (int) $data['client_id']);
+                    })->orWhere(function ($sub) use ($data) {
+                        $sub->where('entity_tag_assignments.entity_type', 'pet')
+                            ->where('entity_tag_assignments.entity_id', (int) $data['pet_id']);
+                    });
+                })
+                ->select(['entity_tags.name', 'entity_tags.instruction', 'entity_tag_assignments.entity_type'])
+                ->first();
+
+            if ($blockingTag) {
+                $who = $blockingTag->entity_type === 'client' ? 'el cliente' : 'la mascota';
+                $extra = $blockingTag->instruction ? " ({$blockingTag->instruction})" : '';
+                return response()->json([
+                    'success' => false,
+                    'message' => "No se puede agendar: {$who} tiene la etiqueta de bloqueo «{$blockingTag->name}»{$extra}.",
+                ], 422);
+            }
+
             $date = Carbon::parse($data['date']);
             $duration = (int) ($data['duration'] ?? 60);
             $districtForAvailability = $data['district'] ?? null;
@@ -1153,34 +1220,43 @@ class AppointmentController extends Controller
 
             /** @var AppointmentPaymentStatusService $paymentStatus */
             $paymentStatus = app(AppointmentPaymentStatusService::class);
-            $remaining = $paymentStatus->remainingAmount($appointment);
-
-            if ($remaining <= AppointmentPaymentStatusService::EPSILON) {
-                return response()->json(['success' => false, 'message' => 'La cita ya está pagada'], 409);
-            }
-
             $method = $request->input('payment_method');
             $cashSessionId = $request->input('cash_session_id');
-            $requestedAmount = $request->filled('amount')
-                ? (float) $request->input('amount')
-                : $remaining;
-            // No exigir más que el saldo; evita cobrar de más por defecto.
-            $amount = round(min($requestedAmount, $remaining), 2);
+            $requestedAmount = $request->filled('amount') ? (float) $request->input('amount') : null;
 
-            if ($amount <= AppointmentPaymentStatusService::EPSILON) {
-                return response()->json(['success' => false, 'message' => 'Monto de cobro inválido'], 422);
-            }
+            $txError = null;
+            DB::transaction(function () use ($appointment, $requestedAmount, $method, $cashSessionId, $request, $paymentStatus, &$txError) {
+                /** @var Appointment $lockedAppointment */
+                $lockedAppointment = Appointment::query()
+                    ->whereKey($appointment->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-            DB::transaction(function () use ($appointment, $amount, $method, $cashSessionId, $request, $paymentStatus) {
+                $remaining = $paymentStatus->remainingAmount($lockedAppointment);
+                if ($remaining <= AppointmentPaymentStatusService::EPSILON) {
+                    $txError = ['message' => 'La cita ya está pagada', 'code' => 409];
+                    return;
+                }
+
+                $amount = round(min($requestedAmount ?? $remaining, $remaining), 2);
+                if ($amount <= AppointmentPaymentStatusService::EPSILON) {
+                    $txError = ['message' => 'Monto de cobro inválido', 'code' => 422];
+                    return;
+                }
+
                 $session = $cashSessionId
-                    ? CashSession::where('id', $cashSessionId)->where('status', 'OPEN')->first()
+                    ? CashSession::where('id', $cashSessionId)
+                        ->where('company_id', $lockedAppointment->company_id)
+                        ->where('status', 'OPEN')
+                        ->lockForUpdate()
+                        ->first()
                     : null;
 
                 Payment::create([
-                    'company_id' => $appointment->company_id,
-                    'branch_id' => $appointment->branch_id,
-                    'invoice_id' => $appointment->invoice_id,
-                    'appointment_id' => $appointment->id,
+                    'company_id' => $lockedAppointment->company_id,
+                    'branch_id' => $lockedAppointment->branch_id,
+                    'invoice_id' => $lockedAppointment->invoice_id,
+                    'appointment_id' => $lockedAppointment->id,
                     'user_id' => Auth::id(),
                     'cash_session_id' => $session?->id,
                     'amount' => $amount,
@@ -1192,35 +1268,35 @@ class AppointmentController extends Controller
                     'status' => 'completed',
                     'reference' => $request->input('reference'),
                     'paid_at' => now(),
-                    'notes' => 'Cobro cita #' . $appointment->id,
+                    'notes' => 'Cobro cita #' . $lockedAppointment->id,
                     'metadata' => [
                         'source' => 'cash_register',
-                        'appointment_id' => $appointment->id,
-                        'tracking_code' => $appointment->tracking_code,
+                        'appointment_id' => $lockedAppointment->id,
+                        'tracking_code' => $lockedAppointment->tracking_code,
                         'payment_method_label' => $method,
                     ],
                 ]);
 
                 CashMovement::create([
-                    'company_id' => $appointment->company_id,
-                    'branch_id' => $appointment->branch_id,
-                    'vehicle_id' => $appointment->vehicle_id,
-                    'appointment_id' => $appointment->id,
+                    'company_id' => $lockedAppointment->company_id,
+                    'branch_id' => $lockedAppointment->branch_id,
+                    'vehicle_id' => $lockedAppointment->vehicle_id,
+                    'appointment_id' => $lockedAppointment->id,
                     'user_id' => Auth::id(),
                     'cash_session_id' => $session?->id,
                     'type' => 'INCOME',
                     'amount' => $amount,
-                    'description' => 'Cobro cita #' . $appointment->id . ' — ' . ($appointment->service_name ?: 'Servicio'),
+                    'description' => 'Cobro cita #' . $lockedAppointment->id . ' — ' . ($lockedAppointment->service_name ?: 'Servicio'),
                     'payment_method' => $method,
                     'reference' => $request->input('reference'),
                     'movement_date' => now(),
                     'metadata' => [
-                        'appointment_id' => $appointment->id,
-                        'tracking_code' => $appointment->tracking_code,
+                        'appointment_id' => $lockedAppointment->id,
+                        'tracking_code' => $lockedAppointment->tracking_code,
                     ],
                 ]);
 
-                $fresh = $appointment->fresh();
+                $fresh = $lockedAppointment->fresh();
                 $status = $paymentStatus->resolveStatus($fresh);
                 $fresh->update([
                     'payment_status' => $status,
@@ -1228,6 +1304,13 @@ class AppointmentController extends Controller
                     'status' => $fresh->status === 'Confirmada' ? 'Completada' : $fresh->status,
                 ]);
             });
+
+            if ($txError !== null) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $txError['message'],
+                ], $txError['code']);
+            }
 
             $updated = $appointment->fresh()->load(['client', 'pet', 'vehicle']);
 

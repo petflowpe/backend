@@ -221,7 +221,24 @@ class PurchaseOrderService
         }
 
         return DB::transaction(function () use ($order, $lines, $invoice, $userId, $defaultAreaId) {
-            $order->loadMissing('items.product');
+            /** @var PurchaseOrder $order */
+            $order = PurchaseOrder::query()
+                ->whereKey($order->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (in_array($order->status, ['cancelled'], true)) {
+                throw new Exception('No se puede recibir una orden cancelada');
+            }
+            if (in_array($order->approval_status, ['pending_approval', 'rejected'], true)) {
+                throw new Exception('La orden requiere aprobación antes de recibir mercadería');
+            }
+
+            $lockedItems = \App\Models\PurchaseOrderItem::query()
+                ->where('purchase_order_id', $order->id)
+                ->lockForUpdate()
+                ->get();
+            $order->setRelation('items', $lockedItems);
             $receivedAny = false;
             $settings = CompanyPurchaseSetting::forCompany((int) $order->company_id);
             $alertPct = (float) $settings->price_alert_percent;

@@ -110,10 +110,52 @@ class MercadoPagoService
         ];
     }
 
+    public function verifyWebhookSignature(int $companyId, \Illuminate\Http\Request $request): bool
+    {
+        $cfg = $this->settings->credentials($companyId, 'mercado_pago');
+        $secret = trim((string) ($cfg['webhook_secret'] ?? env('MERCADOPAGO_WEBHOOK_SECRET', '')));
+
+        // En producción el secreto es obligatorio; en local/testing si no hay secreto configurado,
+        // aún se valida obligatoriamente consultando el estado real contra la API de Mercado Pago.
+        if ($secret === '') {
+            return !app()->environment('production');
+        }
+
+        $xSignature = (string) $request->header('x-signature', '');
+        $xRequestId = (string) $request->header('x-request-id', '');
+        $dataId = (string) ($request->query('data.id') ?? $request->input('data.id') ?? $request->input('id') ?? '');
+
+        if ($xSignature === '' || $dataId === '') {
+            return false;
+        }
+
+        $ts = '';
+        $v1 = '';
+        foreach (explode(',', $xSignature) as $part) {
+            [$k, $val] = array_pad(explode('=', trim($part), 2), 2, '');
+            if ($k === 'ts') {
+                $ts = $val;
+            } elseif ($k === 'v1') {
+                $v1 = $val;
+            }
+        }
+
+        if ($ts === '' || $v1 === '') {
+            return false;
+        }
+
+        $manifest = "id:{$dataId};request-id:{$xRequestId};ts:{$ts};";
+        $expected = hash_hmac('sha256', $manifest, $secret);
+
+        return hash_equals($expected, $v1);
+    }
+
     public function handleWebhook(int $companyId, array $payload): ?Payment
     {
-        $paymentId = $payload['data']['id'] ?? $payload['id'] ?? null;
-        if (!$paymentId) {
+        $rawPaymentId = $payload['data']['id'] ?? $payload['id'] ?? null;
+        $paymentId = is_scalar($rawPaymentId) ? trim((string) $rawPaymentId) : '';
+        // Prevenir SSRF / path traversal: los IDs de pago de Mercado Pago son numéricos.
+        if ($paymentId === '' || !ctype_digit($paymentId)) {
             return null;
         }
 
@@ -125,6 +167,7 @@ class MercadoPagoService
 
         $mpPayment = Http::withToken($token)
             ->acceptJson()
+            ->timeout(15)
             ->get('https://api.mercadopago.com/v1/payments/' . $paymentId);
 
         if (!$mpPayment->successful()) {
@@ -137,39 +180,45 @@ class MercadoPagoService
             return null;
         }
 
-        $payment = Payment::where('company_id', $companyId)
-            ->where('reference', $externalRef)
-            ->where('gateway', 'mercado_pago')
-            ->first();
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($companyId, $externalRef, $paymentId, $mpData) {
+            $payment = Payment::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->where('reference', $externalRef)
+                ->where('gateway', 'mercado_pago')
+                ->lockForUpdate()
+                ->first();
 
-        if (!$payment) {
-            return null;
-        }
+            if (!$payment) {
+                return null;
+            }
 
-        $status = match ($mpData['status'] ?? '') {
-            'approved' => 'completed',
-            'pending', 'in_process' => 'pending',
-            'rejected', 'cancelled' => 'failed',
-            'refunded' => 'refunded',
-            default => $payment->status,
-        };
+            $wasCompleted = $payment->status === 'completed';
 
-        $fee = (float) ($mpData['fee_details'][0]['amount'] ?? 0);
-        $amount = (float) ($mpData['transaction_amount'] ?? $payment->amount);
+            $status = match ($mpData['status'] ?? '') {
+                'approved' => 'completed',
+                'pending', 'in_process' => 'pending',
+                'rejected', 'cancelled' => 'failed',
+                'refunded' => 'refunded',
+                default => $payment->status,
+            };
 
-        $payment->update([
-            'status' => $status,
-            'external_id' => (string) $paymentId,
-            'fee' => $fee,
-            'net_amount' => max(0, $amount - $fee),
-            'paid_at' => $status === 'completed' ? now() : $payment->paid_at,
-            'metadata' => array_merge($payment->metadata ?? [], ['mp_payment' => $mpData]),
-        ]);
+            $fee = (float) ($mpData['fee_details'][0]['amount'] ?? 0);
+            $amount = (float) ($mpData['transaction_amount'] ?? $payment->amount);
 
-        if ($status === 'completed') {
-            app(\App\Services\PaymentLedgerSyncService::class)->onPaymentCompleted($payment->fresh());
-        }
+            $payment->update([
+                'status' => $status,
+                'external_id' => $paymentId,
+                'fee' => $fee,
+                'net_amount' => max(0, $amount - $fee),
+                'paid_at' => $status === 'completed' ? ($payment->paid_at ?? now()) : $payment->paid_at,
+                'metadata' => array_merge($payment->metadata ?? [], ['mp_payment' => $mpData]),
+            ]);
 
-        return $payment->fresh();
+            if ($status === 'completed' && !$wasCompleted) {
+                app(\App\Services\PaymentLedgerSyncService::class)->onPaymentCompleted($payment->fresh());
+            }
+
+            return $payment->fresh();
+        });
     }
 }

@@ -60,6 +60,7 @@ class DemoDataSeeder extends Seeder
             ClientsAndPetsSeeder::class,
             NotificationSeeder::class,
             LogisticsDemoSeeder::class,
+            SystemFlowDemoSeeder::class,
         ]);
     }
 }

@@ -81,29 +81,60 @@ class PaymentController extends Controller
             $branchId = $branchId ?? $appointment->branch_id;
         }
 
+        $cashSessionId = $validated['cash_session_id'] ?? null;
+        if ($cashSessionId) {
+            $session = \App\Models\CashSession::withoutGlobalScopes()->find($cashSessionId);
+            if (! $session || (int) $session->company_id !== $companyId) {
+                return response()->json(['success' => false, 'message' => 'La sesión de caja no pertenece a esta empresa'], 403);
+            }
+            if ($session->status !== 'OPEN') {
+                return response()->json(['success' => false, 'message' => 'La sesión de caja indicada ya está cerrada'], 422);
+            }
+        }
+
         $amount = (float) $validated['amount'];
         $fee = (float) ($validated['fee'] ?? 0);
 
-        $payment = Payment::create([
-            'company_id' => $companyId,
-            'branch_id' => $branchId,
-            'invoice_id' => $invoiceId,
-            'appointment_id' => $appointmentId,
-            'user_id' => Auth::id(),
-            'cash_session_id' => $validated['cash_session_id'] ?? null,
-            'amount' => $amount,
-            'fee' => $fee,
-            'net_amount' => max(0, $amount - $fee),
-            'currency' => 'PEN',
-            'method' => $validated['method'],
-            'gateway' => 'manual',
-            'status' => 'completed',
-            'reference' => $validated['reference'] ?? null,
-            'paid_at' => now(),
-            'notes' => $validated['notes'] ?? null,
-        ]);
+        $payment = \Illuminate\Support\Facades\DB::transaction(function () use (
+            $companyId,
+            $branchId,
+            $invoiceId,
+            $appointmentId,
+            $cashSessionId,
+            $amount,
+            $fee,
+            $validated
+        ) {
+            if ($appointmentId) {
+                Appointment::query()->whereKey($appointmentId)->lockForUpdate()->first();
+            }
+            if ($invoiceId) {
+                Invoice::query()->whereKey($invoiceId)->lockForUpdate()->first();
+            }
 
-        app(\App\Services\PaymentLedgerSyncService::class)->onPaymentCompleted($payment->fresh());
+            $payment = Payment::create([
+                'company_id' => $companyId,
+                'branch_id' => $branchId,
+                'invoice_id' => $invoiceId,
+                'appointment_id' => $appointmentId,
+                'user_id' => Auth::id(),
+                'cash_session_id' => $cashSessionId,
+                'amount' => $amount,
+                'fee' => $fee,
+                'net_amount' => max(0, $amount - $fee),
+                'currency' => 'PEN',
+                'method' => $validated['method'],
+                'gateway' => 'manual',
+                'status' => 'completed',
+                'reference' => $validated['reference'] ?? null,
+                'paid_at' => now(),
+                'notes' => $validated['notes'] ?? null,
+            ]);
+
+            app(\App\Services\PaymentLedgerSyncService::class)->onPaymentCompleted($payment->fresh());
+
+            return $payment;
+        });
 
         return response()->json([
             'success' => true,

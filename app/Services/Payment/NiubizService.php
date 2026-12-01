@@ -137,24 +137,90 @@ class NiubizService
         ];
     }
 
-    public function markCompletedFromWebhook(Payment $payment, array $payload): Payment
+    public function verifyWebhookRequest(int $companyId, \Illuminate\Http\Request $request): bool
     {
-        $status = match (strtoupper((string) ($payload['status'] ?? $payload['ACTION'] ?? ''))) {
-            'AUTHORIZED', 'APPROVED', 'CONFIRM' => 'completed',
-            'REJECTED', 'DENIED' => 'failed',
-            default => 'pending',
-        };
+        $cfg = $this->settings->credentials($companyId, 'niubiz');
+        $secret = trim((string) ($cfg['webhook_secret'] ?? env('NIUBIZ_WEBHOOK_SECRET', '')));
 
-        $payment->update([
-            'status' => $status,
-            'paid_at' => $status === 'completed' ? now() : $payment->paid_at,
-            'metadata' => array_merge($payment->metadata ?? [], ['niubiz_webhook' => $payload]),
-        ]);
-
-        if ($status === 'completed') {
-            app(\App\Services\PaymentLedgerSyncService::class)->onPaymentCompleted($payment->fresh());
+        if ($secret === '') {
+            // Nunca aceptar webhooks Niubiz sin secreto configurado
+            return false;
         }
 
-        return $payment->fresh();
+        // Soportar firma HMAC-SHA256 en X-Niubiz-Signature o secreto compartido en X-Webhook-Secret
+        $signatureHeader = trim((string) $request->header('X-Niubiz-Signature', ''));
+        if ($signatureHeader !== '') {
+            $expectedHmac = hash_hmac('sha256', (string) $request->getContent(), $secret);
+            if (hash_equals($expectedHmac, $signatureHeader)) {
+                return true;
+            }
+        }
+
+        $tokenHeader = trim((string) $request->header('X-Webhook-Secret', ''));
+        if ($tokenHeader !== '' && hash_equals($secret, $tokenHeader)) {
+            return true;
+        }
+
+        return false;
+    }
+
+    public function markCompletedFromWebhook(Payment $payment, array $payload): Payment
+    {
+        // Si llega transactionToken de Niubiz, autorizar/verificar autoritativamente contra el API de Niubiz
+        $verifiedPayload = $payload;
+        $transactionToken = trim((string) ($payload['transactionToken'] ?? $payload['transaction_token'] ?? ''));
+
+        if ($transactionToken !== '' && $this->isConfigured((int) $payment->company_id)) {
+            $cfg = $this->settings->credentials((int) $payment->company_id, 'niubiz');
+            $merchantId = (string) ($cfg['merchant_id'] ?? '');
+            $base = $this->baseUrl($cfg['environment'] ?? 'sandbox');
+            $secToken = $this->securityToken((int) $payment->company_id);
+
+            $authResp = Http::withHeaders([
+                'Authorization' => $secToken,
+                'Content-Type' => 'application/json',
+            ])->timeout(15)->post($base . '/api.authorization/v3/authorization/ecommerce/' . $merchantId, [
+                'channel' => 'web',
+                'captureType' => 'manual',
+                'countable' => true,
+                'order' => [
+                    'tokenId' => $transactionToken,
+                    'purchaseNumber' => (string) $payment->external_id,
+                    'amount' => round((float) $payment->amount, 2),
+                    'currency' => $payment->currency === 'USD' ? 'USD' : 'PEN',
+                ],
+            ]);
+
+            if ($authResp->successful()) {
+                $verifiedPayload = $authResp->json() ?? [];
+                $actionCode = (string) ($verifiedPayload['dataMap']['ACTION_CODE'] ?? $verifiedPayload['order']['actionCode'] ?? '');
+                $verifiedPayload['status'] = $actionCode === '000' ? 'AUTHORIZED' : 'REJECTED';
+            } else {
+                $verifiedPayload['status'] = 'REJECTED';
+            }
+        }
+
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($payment, $verifiedPayload) {
+            $locked = Payment::withoutGlobalScopes()->lockForUpdate()->findOrFail($payment->id);
+            $wasCompleted = $locked->status === 'completed';
+
+            $status = match (strtoupper((string) ($verifiedPayload['status'] ?? $verifiedPayload['ACTION'] ?? ''))) {
+                'AUTHORIZED', 'APPROVED', 'CONFIRM' => 'completed',
+                'REJECTED', 'DENIED' => 'failed',
+                default => $locked->status === 'completed' ? 'completed' : 'pending',
+            };
+
+            $locked->update([
+                'status' => $status,
+                'paid_at' => $status === 'completed' ? ($locked->paid_at ?? now()) : $locked->paid_at,
+                'metadata' => array_merge($locked->metadata ?? [], ['niubiz_webhook' => $verifiedPayload]),
+            ]);
+
+            if ($status === 'completed' && !$wasCompleted) {
+                app(\App\Services\PaymentLedgerSyncService::class)->onPaymentCompleted($locked->fresh());
+            }
+
+            return $locked->fresh();
+        });
     }
 }

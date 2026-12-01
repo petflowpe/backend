@@ -7,12 +7,29 @@ use App\Models\Correlative;
 use App\Models\Branch;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Exception;
 
 class CorrelativeController extends Controller
 {
+    /**
+     * Verificar que el usuario autenticado puede acceder a la empresa dueña de la sucursal.
+     */
+    private function denyBranchAccess(Branch $branch): ?JsonResponse
+    {
+        $user = Auth::user();
+        if (! $user || ! $user->canAccessCompany((int) $branch->company_id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'No tienes permisos para gestionar correlativos de esta sucursal.',
+            ], 403);
+        }
+
+        return null;
+    }
+
     /**
      * Tipos de documentos SUNAT válidos
      */
@@ -32,6 +49,9 @@ class CorrelativeController extends Controller
      */
     public function index(Branch $branch): JsonResponse
     {
+        if ($denied = $this->denyBranchAccess($branch)) {
+            return $denied;
+        }
         try {
             $correlatives = $branch->correlatives()
                                   ->orderBy('tipo_documento')
@@ -87,6 +107,9 @@ class CorrelativeController extends Controller
      */
     public function store(Request $request, Branch $branch): JsonResponse
     {
+        if ($denied = $this->denyBranchAccess($branch)) {
+            return $denied;
+        }
         try {
             $validator = Validator::make($request->all(), [
                 'tipo_documento' => 'required|string|max:2|in:' . implode(',', array_keys(self::TIPOS_DOCUMENTO)),
@@ -163,6 +186,9 @@ class CorrelativeController extends Controller
      */
     public function update(Request $request, Branch $branch, Correlative $correlative): JsonResponse
     {
+        if ($denied = $this->denyBranchAccess($branch)) {
+            return $denied;
+        }
         try {
             // Verificar que el correlativo pertenece a la sucursal
             if ($correlative->branch_id !== $branch->id) {
@@ -247,6 +273,9 @@ class CorrelativeController extends Controller
      */
     public function destroy(Branch $branch, Correlative $correlative): JsonResponse
     {
+        if ($denied = $this->denyBranchAccess($branch)) {
+            return $denied;
+        }
         try {
             // Verificar que el correlativo pertenece a la sucursal
             if ($correlative->branch_id !== $branch->id) {
@@ -297,6 +326,9 @@ class CorrelativeController extends Controller
      */
     public function createBatch(Request $request, Branch $branch): JsonResponse
     {
+        if ($denied = $this->denyBranchAccess($branch)) {
+            return $denied;
+        }
         try {
             $validator = Validator::make($request->all(), [
                 'correlativos' => 'required|array|min:1',
@@ -395,6 +427,9 @@ class CorrelativeController extends Controller
      */
     public function increment(Branch $branch, Correlative $correlative): JsonResponse
     {
+        if ($denied = $this->denyBranchAccess($branch)) {
+            return $denied;
+        }
         try {
             // Verificar que el correlativo pertenece a la sucursal
             if ($correlative->branch_id !== $branch->id) {
@@ -446,6 +481,9 @@ class CorrelativeController extends Controller
      */
     public function syncFromSunatConfig(Branch $branch): JsonResponse
     {
+        if ($denied = $this->denyBranchAccess($branch)) {
+            return $denied;
+        }
         try {
             $company = $branch->company;
             $invoice = $company->getInvoiceConfig();

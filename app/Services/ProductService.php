@@ -134,17 +134,29 @@ class ProductService
                 throw new \InvalidArgumentException('No hay área de almacén para ajustar stock. Cree un área en el catálogo.');
             }
 
-            $productStock = ProductStock::firstOrCreate(
-                [
-                    'product_id' => $product->id,
-                    'area_id' => $resolvedAreaId,
-                ],
-                [
-                    'quantity' => 0,
-                    'min_stock' => $product->min_stock,
-                    'max_stock' => $product->max_stock,
-                ]
-            );
+            // Garantizar fila de stock y aplicar bloqueo pesimista para evitar condiciones de carrera (lost updates).
+            $lockedProduct = Product::query()->whereKey($product->id)->lockForUpdate()->firstOrFail();
+
+            $productStock = ProductStock::query()
+                ->where('product_id', $lockedProduct->id)
+                ->where('area_id', $resolvedAreaId)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $productStock) {
+                $productStock = ProductStock::firstOrCreate(
+                    [
+                        'product_id' => $lockedProduct->id,
+                        'area_id' => $resolvedAreaId,
+                    ],
+                    [
+                        'quantity' => 0,
+                        'min_stock' => $lockedProduct->min_stock,
+                        'max_stock' => $lockedProduct->max_stock,
+                    ]
+                );
+                $productStock = ProductStock::query()->whereKey($productStock->id)->lockForUpdate()->firstOrFail();
+            }
 
             $oldQuantity = (float) $productStock->quantity;
 
@@ -154,7 +166,7 @@ class ProductService
             } elseif ($type === 'OUT') {
                 if ($oldQuantity < $quantity) {
                     throw new \InvalidArgumentException(
-                        "Stock insuficiente de {$product->name}: disponible {$oldQuantity}, solicitado {$quantity}"
+                        "Stock insuficiente de {$lockedProduct->name}: disponible {$oldQuantity}, solicitado {$quantity}"
                     );
                 }
                 $productStock->quantity = $oldQuantity - $quantity;
@@ -170,8 +182,9 @@ class ProductService
 
             $productStock->save();
 
-            $totalStock = (float) ProductStock::where('product_id', $product->id)->sum('quantity');
-            $product->update(['stock' => $totalStock]);
+            $totalStock = (float) ProductStock::where('product_id', $lockedProduct->id)->sum('quantity');
+            $lockedProduct->update(['stock' => $totalStock]);
+            $product->stock = $totalStock;
 
             if ($type === 'ADJUST' && abs($movementQty) < 0.0005) {
                 return $productStock->fresh();

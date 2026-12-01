@@ -16,9 +16,14 @@ class AccountingEntryController extends Controller
     public function index(Request $request): JsonResponse
     {
         try {
-            $companyId = $request->integer('company_id', 1);
+            $companyId = \App\Helpers\ScopeHelper::companyId($request)
+                ?? $request->user()?->company_id
+                ?? ($request->user()?->hasRole('super_admin') ? $request->integer('company_id') : null);
+            if (! $companyId) {
+                return response()->json(['success' => false, 'message' => 'Empresa no resuelta.'], 422);
+            }
             $query = AccountingEntry::with('lines')
-                ->where('company_id', $companyId)
+                ->where('company_id', (int) $companyId)
                 ->orderByDesc('date')
                 ->orderByDesc('id');
 
@@ -120,8 +125,11 @@ class AccountingEntryController extends Controller
         }
     }
 
-    public function show(AccountingEntry $accounting_entry): JsonResponse
+    public function show(Request $request, AccountingEntry $accounting_entry): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $accounting_entry->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a este asiento contable.'], 403);
+        }
         $accounting_entry->load('lines');
         return response()->json(['success' => true, 'data' => $accounting_entry]);
     }

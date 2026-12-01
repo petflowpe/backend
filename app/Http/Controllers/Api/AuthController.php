@@ -136,7 +136,17 @@ class AuthController extends Controller
 
         $user = $query->first();
 
+        if ($user && $user->isLocked()) {
+            return response()->json([
+                'message' => 'Usuario bloqueado temporalmente por múltiples intentos fallidos. Intenta nuevamente más tarde.',
+                'status' => 'error'
+            ], 423);
+        }
+
         if (!$user || !Hash::check($request->password, $user->password)) {
+            if ($user) {
+                $user->incrementFailedLoginAttempts();
+            }
             return response()->json([
                 'message' => 'Credenciales incorrectas',
                 'status' => 'error'
@@ -150,18 +160,11 @@ class AuthController extends Controller
             ], 401);
         }
 
-        if ($user->isLocked()) {
-            return response()->json([
-                'message' => 'Usuario bloqueado',
-                'status' => 'error'
-            ], 401);
-        }
-
         // Registrar login exitoso
         $user->recordSuccessfulLogin($request->ip());
 
-        // Crear token
-        $abilities = $user->role ? $user->role->getAllPermissions() : ['*'];
+        // Crear token (principio de mínimo privilegio: sin rol = sin permisos)
+        $abilities = $user->role ? $user->role->getAllPermissions() : [];
         $token = $user->createToken('API_ACCESS_TOKEN', $abilities)->plainTextToken;
 
         return response()->json([
@@ -336,15 +339,18 @@ class AuthController extends Controller
     public function forgotPassword(Request $request)
     {
         $request->validate([
-            'email' => 'required|email|exists:users,email',
+            'email' => 'required|email',
         ]);
+
+        // Respuesta uniforme para evitar enumeración de correos registrados.
+        $genericResponse = [
+            'message' => 'Si el correo existe y está activo, recibirá instrucciones para restablecer su contraseña.',
+            'status' => 'ok',
+        ];
 
         $user = User::where('email', $request->email)->first();
         if (!$user || !$user->active) {
-            return response()->json([
-                'message' => 'No existe un usuario activo con ese correo.',
-                'status' => 'error',
-            ], 404);
+            return response()->json($genericResponse);
         }
 
         $token = Str::random(64);
@@ -386,11 +392,7 @@ class AuthController extends Controller
             }
         }
 
-        return response()->json([
-            'message' => 'Si el correo existe, recibirá instrucciones para restablecer su contraseña.',
-            'status' => 'ok',
-            'mail_dispatched' => $mailSent,
-        ]);
+        return response()->json($genericResponse);
     }
 
     /**

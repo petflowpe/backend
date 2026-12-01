@@ -31,7 +31,7 @@ class UserController extends Controller
             }
 
             $query = User::with(['role:id,name,display_name'])
-                ->select(['id', 'name', 'email', 'role_id', 'company_id', 'active', 'last_login_at', 'created_at', 'metadata']);
+                ->select(['id', 'name', 'email', 'document_type', 'document_number', 'role_id', 'company_id', 'active', 'last_login_at', 'created_at', 'metadata']);
 
             $scopeCompanyId = $this->scopedCompanyId($request, $authUser);
             if ($scopeCompanyId) {
@@ -120,6 +120,11 @@ class UserController extends Controller
             'permissions.*' => 'string|max:100',
             'phone' => 'nullable|string|max:40',
             'initials' => 'nullable|string|max:20',
+            'avatar' => 'nullable|string|max:400000',
+            'agenda_enabled' => 'nullable|boolean',
+            'work_schedule_type' => 'nullable|in:full_time,part_time',
+            'work_schedule' => 'nullable|array',
+            'staff_profile' => 'nullable|array',
             'document_type' => 'nullable|in:DNI,CE,RUC,PASS',
             'document_number' => 'nullable|string|max:30|regex:/^[A-Za-z0-9.-]+$/|unique:users,document_number',
             'all_branches_access' => 'nullable|boolean',
@@ -155,6 +160,21 @@ class UserController extends Controller
             }
             if ($request->filled('initials')) {
                 $meta['initials'] = trim($request->string('initials')->toString());
+            }
+            if ($request->filled('avatar')) {
+                $meta['avatar'] = $request->string('avatar')->toString();
+            }
+            if ($request->has('agenda_enabled')) {
+                $meta['agenda_enabled'] = $request->boolean('agenda_enabled');
+            }
+            if ($request->filled('work_schedule_type')) {
+                $meta['work_schedule_type'] = $request->string('work_schedule_type')->toString();
+            }
+            if ($request->has('work_schedule') && is_array($request->input('work_schedule'))) {
+                $meta['work_schedule'] = $request->input('work_schedule');
+            }
+            if ($request->has('staff_profile') && is_array($request->input('staff_profile'))) {
+                $meta['staff_profile'] = $request->input('staff_profile');
             }
             $allAccess = $request->boolean('all_branches_access', true);
             if ($request->has('all_branches_access')) {
@@ -237,6 +257,11 @@ class UserController extends Controller
             'permissions.*' => 'string|max:100',
             'phone' => 'nullable|string|max:40',
             'initials' => 'nullable|string|max:20',
+            'avatar' => 'nullable|string|max:400000',
+            'agenda_enabled' => 'nullable|boolean',
+            'work_schedule_type' => 'nullable|in:full_time,part_time',
+            'work_schedule' => 'nullable|array',
+            'staff_profile' => 'nullable|array',
             'document_type' => 'sometimes|nullable|in:DNI,CE,RUC,PASS',
             'document_number' => [
                 'sometimes',
@@ -331,7 +356,17 @@ class UserController extends Controller
                 }
             }
 
-            if ($request->has('phone') || $request->has('initials') || $request->has('all_branches_access') || $request->has('branch_ids')) {
+            if (
+                $request->has('phone')
+                || $request->has('initials')
+                || $request->has('avatar')
+                || $request->has('agenda_enabled')
+                || $request->has('work_schedule_type')
+                || $request->has('work_schedule')
+                || $request->has('staff_profile')
+                || $request->has('all_branches_access')
+                || $request->has('branch_ids')
+            ) {
                 $meta = $user->metadata ?? [];
                 if ($request->has('phone')) {
                     $phone = $request->input('phone');
@@ -347,6 +382,44 @@ class UserController extends Controller
                         unset($meta['initials']);
                     } else {
                         $meta['initials'] = trim((string) $initials);
+                    }
+                }
+                if ($request->has('avatar')) {
+                    $avatar = $request->input('avatar');
+                    if ($avatar === null || trim((string) $avatar) === '') {
+                        unset($meta['avatar']);
+                    } else {
+                        $meta['avatar'] = trim((string) $avatar);
+                    }
+                }
+                if ($request->has('agenda_enabled')) {
+                    $meta['agenda_enabled'] = $request->boolean('agenda_enabled');
+                }
+                if ($request->has('work_schedule_type')) {
+                    $wst = $request->input('work_schedule_type');
+                    if ($wst === null || $wst === '') {
+                        unset($meta['work_schedule_type']);
+                    } else {
+                        $meta['work_schedule_type'] = $wst;
+                    }
+                }
+                if ($request->has('work_schedule')) {
+                    $ws = $request->input('work_schedule');
+                    if (!is_array($ws)) {
+                        unset($meta['work_schedule']);
+                    } else {
+                        $meta['work_schedule'] = $ws;
+                    }
+                }
+                if ($request->has('staff_profile')) {
+                    $sp = $request->input('staff_profile');
+                    if (!is_array($sp)) {
+                        unset($meta['staff_profile']);
+                    } else {
+                        $meta['staff_profile'] = array_merge(
+                            is_array($meta['staff_profile'] ?? null) ? $meta['staff_profile'] : [],
+                            $sp
+                        );
                     }
                 }
                 if ($request->has('all_branches_access')) {
@@ -515,6 +588,11 @@ class UserController extends Controller
             'active' => $user->active,
             'phone' => $meta['phone'] ?? null,
             'initials' => $meta['initials'] ?? null,
+            'avatar' => $meta['avatar'] ?? null,
+            'agenda_enabled' => array_key_exists('agenda_enabled', $meta) ? (bool) $meta['agenda_enabled'] : false,
+            'work_schedule_type' => $meta['work_schedule_type'] ?? 'full_time',
+            'work_schedule' => isset($meta['work_schedule']) && is_array($meta['work_schedule']) ? $meta['work_schedule'] : null,
+            'staff_profile' => isset($meta['staff_profile']) && is_array($meta['staff_profile']) ? $meta['staff_profile'] : null,
             'all_branches_access' => array_key_exists('all_branches_access', $meta)
                 ? (bool) $meta['all_branches_access']
                 : null,

@@ -45,78 +45,97 @@ class AppointmentBillingService
 
     public function issue(Appointment $appointment, array $options = []): array
     {
-        if ($appointment->boleta_id || $appointment->invoice_id) {
-            throw new Exception('La cita ya tiene un comprobante emitido');
-        }
-
-        if (!in_array($appointment->status, ['Completada', 'En Proceso', 'Confirmada'], true)) {
-            throw new Exception('Solo se puede facturar citas confirmadas, en proceso o completadas');
-        }
-
-        $appointment->load(['client', 'pet', 'items.product', 'branch']);
-
-        $tipo = $options['tipo'] ?? 'auto';
-        if ($tipo === 'auto') {
-            $tipo = $this->resolveDocumentType($appointment->client);
-        }
-        if (!in_array($tipo, ['01', '03'], true)) {
-            throw new Exception('Tipo de comprobante no válido');
-        }
-
-        // Validar stock antes de emitir; el descuento kardex ocurre tras crear el CPE.
-        $this->stockService->assertStockAvailable($appointment);
-
-        $payload = $this->buildDocumentPayload($appointment, $tipo, $options['serie'] ?? null, $options);
-        // El stock de citas (insumos + ítems PRODUCTO) lo descuenta deductOnInvoice.
-        $payload['skip_stock'] = true;
         $sendSunat = (bool) ($options['send_to_sunat'] ?? false);
 
-        if ($tipo === '01') {
-            $payload['tipo_operacion'] = '0101';
-            $payload['forma_pago_tipo'] = $payload['forma_pago_tipo'] ?? 'Contado';
-            $invoice = $this->documentService->createInvoice($payload);
-            $invoice->update(['appointment_id' => $appointment->id]);
+        // Fase 1 (Atómica con lockForUpdate): valida, crea CPE, enlaza cita y descuenta stock sin carrera.
+        $issued = \Illuminate\Support\Facades\DB::transaction(function () use ($appointment, $options) {
+            /** @var Appointment $locked */
+            $locked = Appointment::query()
+                ->whereKey($appointment->id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-            if ($sendSunat) {
-                $this->documentService->sendToSunat($invoice, 'invoice');
-                $invoice->refresh();
+            if ($locked->boleta_id || $locked->invoice_id) {
+                throw new Exception('La cita ya tiene un comprobante emitido');
             }
 
-            // Emitir CPE no implica cobro: no forzar Pagado (crédito / parcial permitido).
-            $appointment->update([
-                'invoice_id' => $invoice->id,
+            if (!in_array($locked->status, ['Completada', 'En Proceso', 'Confirmada'], true)) {
+                throw new Exception('Solo se puede facturar citas confirmadas, en proceso o completadas');
+            }
+
+            $locked->load(['client', 'pet', 'items.product', 'branch']);
+
+            $tipo = $options['tipo'] ?? 'auto';
+            if ($tipo === 'auto') {
+                $tipo = $this->resolveDocumentType($locked->client);
+            }
+            if (!in_array($tipo, ['01', '03'], true)) {
+                throw new Exception('Tipo de comprobante no válido');
+            }
+
+            // Validar stock antes de emitir; el descuento kardex ocurre dentro de la misma transacción.
+            $this->stockService->assertStockAvailable($locked);
+
+            $payload = $this->buildDocumentPayload($locked, $tipo, $options['serie'] ?? null, $options);
+            // El stock de citas (insumos + ítems PRODUCTO) lo descuenta deductOnInvoice.
+            $payload['skip_stock'] = true;
+
+            if ($tipo === '01') {
+                $payload['tipo_operacion'] = '0101';
+                $payload['forma_pago_tipo'] = $payload['forma_pago_tipo'] ?? 'Contado';
+                $invoice = $this->documentService->createInvoice($payload);
+                $invoice->update(['appointment_id' => $locked->id]);
+
+                // Emitir CPE no implica cobro: no forzar Pagado (crédito / parcial permitido).
+                $locked->update([
+                    'invoice_id' => $invoice->id,
+                ]);
+                $this->stockService->deductOnInvoice($locked->fresh(['items']));
+                $this->paymentStatusService->sync($locked->fresh());
+
+                return [
+                    'tipo_documento' => '01',
+                    'document' => $invoice,
+                ];
+            }
+
+            // Boleta: SUNAT no usa forma_pago Contado/Credito; se emite al contado operativo.
+            $boleta = $this->documentService->createBoleta($payload);
+            $boleta->update(['appointment_id' => $locked->id]);
+
+            $locked->update([
+                'boleta_id' => $boleta->id,
             ]);
-            $this->stockService->deductOnInvoice($appointment->fresh(['items']));
-            $this->paymentStatusService->sync($appointment->fresh());
+            $this->stockService->deductOnInvoice($locked->fresh(['items']));
+            $this->paymentStatusService->sync($locked->fresh());
 
             return [
+                'tipo_documento' => '03',
+                'document' => $boleta,
+            ];
+        });
+
+        // Fase 2 (Red externa SUNAT fuera de la transacción de BD para evitar locks prolongados)
+        $doc = $issued['document'];
+        if ($sendSunat) {
+            $this->documentService->sendToSunat($doc, $issued['tipo_documento'] === '01' ? 'invoice' : 'boleta');
+            $doc->refresh();
+        }
+
+        if ($issued['tipo_documento'] === '01') {
+            return [
                 'tipo_documento' => '01',
-                'document' => $invoice->load(['client', 'branch']),
-                'numero_completo' => $invoice->numero_completo,
-                'forma_pago_tipo' => $invoice->forma_pago_tipo,
-                'fecha_vencimiento' => optional($invoice->fecha_vencimiento)->toDateString(),
+                'document' => $doc->load(['client', 'branch']),
+                'numero_completo' => $doc->numero_completo,
+                'forma_pago_tipo' => $doc->forma_pago_tipo,
+                'fecha_vencimiento' => optional($doc->fecha_vencimiento)->toDateString(),
             ];
         }
 
-        // Boleta: SUNAT no usa forma_pago Contado/Credito; se emite al contado operativo.
-        $boleta = $this->documentService->createBoleta($payload);
-        $boleta->update(['appointment_id' => $appointment->id]);
-
-        if ($sendSunat) {
-            $this->documentService->sendToSunat($boleta, 'boleta');
-            $boleta->refresh();
-        }
-
-        $appointment->update([
-            'boleta_id' => $boleta->id,
-        ]);
-        $this->stockService->deductOnInvoice($appointment->fresh(['items']));
-        $this->paymentStatusService->sync($appointment->fresh());
-
         return [
             'tipo_documento' => '03',
-            'document' => $boleta->load(['client', 'branch']),
-            'numero_completo' => $boleta->numero_completo,
+            'document' => $doc->load(['client', 'branch']),
+            'numero_completo' => $doc->numero_completo,
             'forma_pago_tipo' => 'Contado',
         ];
     }

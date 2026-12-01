@@ -13,6 +13,7 @@ use App\Services\AppointmentPaymentStatusService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 
 class CashSessionController extends Controller
 {
@@ -243,63 +244,173 @@ class CashSessionController extends Controller
 
         $companyId = (int) $validated['company_id'];
         $branchId = (int) $validated['branch_id'];
+        if (! $request->user()?->canAccessCompany($companyId)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta empresa.'], 403);
+        }
         if (!ScopeHelper::branchBelongsToCompany($branchId, $companyId)) {
             return response()->json(['success' => false, 'message' => 'La sucursal no pertenece a la empresa indicada.'], 422);
         }
+        if (!empty($validated['vehicle_id'])) {
+            $vehicleOk = \App\Models\Vehicle::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->where('id', (int) $validated['vehicle_id'])
+                ->exists();
+            if (! $vehicleOk) {
+                return response()->json(['success' => false, 'message' => 'El vehículo no pertenece a la empresa indicada.'], 422);
+            }
+        }
 
-        $openExists = CashSession::where('company_id', $companyId)
-            ->where('branch_id', $branchId)
-            ->where('status', 'OPEN')
-            ->when(!empty($validated['vehicle_id']), fn ($q) => $q->where('vehicle_id', $validated['vehicle_id']))
-            ->when(empty($validated['vehicle_id']), fn ($q) => $q->whereNull('vehicle_id'))
-            ->exists();
+        $result = DB::transaction(function () use ($companyId, $branchId, $validated) {
+            $openQuery = CashSession::where('company_id', $companyId)
+                ->where('branch_id', $branchId)
+                ->where('status', 'OPEN')
+                ->when(!empty($validated['vehicle_id']), fn ($q) => $q->where('vehicle_id', $validated['vehicle_id']))
+                ->when(empty($validated['vehicle_id']), fn ($q) => $q->whereNull('vehicle_id'))
+                ->lockForUpdate();
 
-        if ($openExists) {
+            $openSessions = $openQuery->get();
+            $today = now()->toDateString();
+            $hasActiveToday = false;
+
+            foreach ($openSessions as $existing) {
+                if ($existing->opened_at && $existing->opened_at->toDateString() < $today) {
+                    $existing->update([
+                        'status' => 'CLOSED',
+                        'closed_at' => now(),
+                        'closing_amount' => $existing->opening_amount,
+                        'expected_cash' => $existing->opening_amount,
+                        'difference' => 0,
+                        'notes' => trim(($existing->notes ? $existing->notes.' | ' : '').'Auto-cerrada por sesión obsoleta'),
+                    ]);
+                } else {
+                    $hasActiveToday = true;
+                }
+            }
+
+            if ($hasActiveToday) {
+                return null;
+            }
+
+            return CashSession::create([
+                'company_id' => $companyId,
+                'branch_id' => $branchId,
+                'vehicle_id' => $validated['vehicle_id'] ?? null,
+                'user_id' => Auth::id(),
+                'opening_amount' => $validated['opening_amount'] ?? 0,
+                'opened_at' => now(),
+                'status' => 'OPEN',
+                'notes' => $validated['notes'] ?? null,
+            ]);
+        });
+
+        if (! $result) {
             return response()->json([
                 'success' => false,
                 'message' => 'Ya existe una sesión de caja abierta para este turno.',
             ], 409);
         }
 
-        $session = CashSession::create([
-            'company_id' => $companyId,
-            'branch_id' => $branchId,
-            'vehicle_id' => $validated['vehicle_id'] ?? null,
-            'user_id' => Auth::id(),
-            'opening_amount' => $validated['opening_amount'] ?? 0,
-            'opened_at' => now(),
-            'status' => 'OPEN',
-            'notes' => $validated['notes'] ?? null,
-        ]);
-
         return response()->json([
             'success' => true,
-            'data' => $session->load(['company', 'branch', 'user', 'vehicle']),
+            'data' => $result->load(['company', 'branch', 'user', 'vehicle']),
         ], 201);
     }
 
     public function close(Request $request, CashSession $cashSession): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $cashSession->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta sesión de caja.'], 403);
+        }
+
         $validated = $request->validate([
             'closing_amount' => ['required', 'numeric'],
             'expected_cash' => ['nullable', 'numeric'],
             'notes' => ['nullable', 'string'],
         ]);
 
-        $expected = $validated['expected_cash'] ?? $cashSession->opening_amount;
+        if ($cashSession->status === 'CLOSED') {
+            return response()->json([
+                'success' => true,
+                'data' => $cashSession->load(['company', 'branch', 'user', 'vehicle']),
+                'message' => 'La sesión ya estaba cerrada.',
+            ]);
+        }
 
-        $cashSession->update([
-            'closing_amount' => $validated['closing_amount'],
-            'expected_cash' => $expected,
-            'difference' => $validated['closing_amount'] - $expected,
-            'closed_at' => now(),
-            'status' => 'CLOSED',
-            'notes' => $validated['notes'] ?? $cashSession->notes,
-        ]);
+        $closingAmount = (float) $validated['closing_amount'];
+        $notes = $validated['notes'] ?? $cashSession->notes;
+        $closedAt = now();
+
+        $session = DB::transaction(function () use ($cashSession, $closingAmount, $notes, $closedAt) {
+            /** @var CashSession $locked */
+            $locked = CashSession::query()
+                ->whereKey($cashSession->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($locked->status === 'CLOSED') {
+                return $locked;
+            }
+
+            // Recalcular saldo esperado autoritativamente en servidor desde apertura + movimientos en efectivo
+            $cashIn = (float) CashMovement::query()
+                ->where('cash_session_id', $locked->id)
+                ->where('type', 'INCOME')
+                ->where(function ($q) {
+                    $q->whereNull('payment_method')
+                        ->orWhereRaw('LOWER(payment_method) IN (?, ?)', ['efectivo', 'cash']);
+                })
+                ->sum('amount');
+
+            $cashOut = (float) CashMovement::query()
+                ->where('cash_session_id', $locked->id)
+                ->where('type', 'EXPENSE')
+                ->where(function ($q) {
+                    $q->whereNull('payment_method')
+                        ->orWhereRaw('LOWER(payment_method) IN (?, ?)', ['efectivo', 'cash']);
+                })
+                ->sum('amount');
+
+            $expected = round((float) $locked->opening_amount + $cashIn - $cashOut, 2);
+
+            $locked->update([
+                'closing_amount' => $closingAmount,
+                'expected_cash' => $expected,
+                'difference' => round($closingAmount - $expected, 2),
+                'closed_at' => $closedAt,
+                'status' => 'CLOSED',
+                'notes' => $notes,
+            ]);
+
+            // Cierra zombies OPEN del mismo turno (misma empresa/sucursal/móvil).
+            // Evita que al cerrar una quede otra abierta y la UI “no cierre”.
+            $zombieQuery = CashSession::query()
+                ->where('company_id', $locked->company_id)
+                ->where('branch_id', $locked->branch_id)
+                ->where('status', 'OPEN')
+                ->where('id', '!=', $locked->id);
+
+            if ($locked->vehicle_id) {
+                $zombieQuery->where('vehicle_id', $locked->vehicle_id);
+            } else {
+                $zombieQuery->whereNull('vehicle_id');
+            }
+
+            $zombieQuery->update([
+                'closing_amount' => $closingAmount,
+                'expected_cash' => $expected,
+                'difference' => $closingAmount - $expected,
+                'closed_at' => $closedAt,
+                'status' => 'CLOSED',
+                'notes' => trim(($notes ? $notes.' | ' : '').'Cerrada junto a sesión #'.$locked->id),
+                'updated_at' => $closedAt,
+            ]);
+
+            return $locked->fresh();
+        });
 
         return response()->json([
             'success' => true,
-            'data' => $cashSession->fresh()->load(['company', 'branch', 'user', 'vehicle']),
+            'data' => $session->load(['company', 'branch', 'user', 'vehicle']),
         ]);
     }
 

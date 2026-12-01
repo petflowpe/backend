@@ -4,6 +4,7 @@ use App\Models\DispatchGuide;
 use App\Models\Company;
 use App\Models\Branch;
 use App\Models\Client;
+use App\Models\Role;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
@@ -13,8 +14,13 @@ uses(RefreshDatabase::class);
 beforeEach(function () {
     $this->company = Company::factory()->create(['activo' => true]);
     $this->branch = Branch::factory()->create(['company_id' => $this->company->id]);
+    $role = Role::firstOrCreate(
+        ['name' => 'company_admin'],
+        ['display_name' => 'Admin de empresa', 'permissions' => ['*'], 'is_system' => true, 'active' => true]
+    );
     $this->user = User::factory()->create([
         'company_id' => $this->company->id,
+        'role_id' => $role->id,
         'active' => true,
     ]);
     Sanctum::actingAs($this->user, ['*']);

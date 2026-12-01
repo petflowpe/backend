@@ -57,13 +57,21 @@ class ZoneController extends Controller
         return response()->json(['success' => true, 'data' => $zone], 201);
     }
 
-    public function show(Zone $zone): JsonResponse
+    public function show(Request $request, Zone $zone): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $zone->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta zona.'], 403);
+        }
+
         return response()->json(['success' => true, 'data' => $zone]);
     }
 
     public function update(Request $request, Zone $zone): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $zone->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta zona.'], 403);
+        }
+
         $validated = $request->validate([
             'name' => 'sometimes|string|max:255',
             'color' => 'nullable|string|max:20',
@@ -77,8 +85,12 @@ class ZoneController extends Controller
         return response()->json(['success' => true, 'data' => $zone->fresh()]);
     }
 
-    public function destroy(Zone $zone): JsonResponse
+    public function destroy(Request $request, Zone $zone): JsonResponse
     {
+        if (! $request->user()?->canAccessCompany((int) $zone->company_id)) {
+            return response()->json(['success' => false, 'message' => 'No tienes acceso a esta zona.'], 403);
+        }
+
         $zone->delete();
         return response()->json(['success' => true, 'message' => 'Zona eliminada']);
     }

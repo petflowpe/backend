@@ -18,6 +18,13 @@ return new class extends Migration
             return;
         }
 
+        if (Schema::getConnection()->getDriverName() !== 'mysql') {
+            Schema::table('payments', function (Blueprint $table) {
+                $table->unsignedBigInteger('invoice_id')->nullable()->change();
+            });
+            return;
+        }
+
         // Quitar FK existente (nombre varía según motor/historial).
         $fk = collect(DB::select(
             'SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE
@@ -57,6 +64,10 @@ return new class extends Migration
         // No restaurar NOT NULL si hay filas con invoice_id null.
         $nulls = DB::table('payments')->whereNull('invoice_id')->count();
         if ($nulls > 0) {
+            return;
+        }
+
+        if (Schema::getConnection()->getDriverName() !== 'mysql') {
             return;
         }
 
