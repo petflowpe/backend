@@ -62,7 +62,7 @@ jobs:
           ssh -i ~/.ssh/deploy_key \
             -o BatchMode=yes \
             -o ConnectTimeout=30 \
-            -o StrictHostKeyChecking=no \
+            -o StrictHostKeyChecking=accept-new \
             "$SSH_USER@$SSH_HOST" \
             "DEPLOY_PATH='$DEPLOY_PATH' bash -s" << 'REMOTE_SCRIPT'
           set -euo pipefail
@@ -121,7 +121,7 @@ jobs:
             --exclude storage/logs \
             --exclude node_modules \
             --exclude tests \
-            -e "ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no" \
+            -e "ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
             ./ "$SSH_USER@$SSH_HOST:$DEPLOY_PATH/"
 
       - name: Post-deploy en VPS
@@ -134,13 +134,12 @@ jobs:
           ssh -i ~/.ssh/deploy_key \
             -o BatchMode=yes \
             -o ConnectTimeout=30 \
-            -o StrictHostKeyChecking=no \
+            -o StrictHostKeyChecking=accept-new \
             "$SSH_USER@$SSH_HOST" \
             "DEPLOY_PATH='$DEPLOY_PATH' RUN_SEEDERS='${RUN_SEEDERS:-false}' ENSURE_ADMIN_PASSWORD='${ENSURE_ADMIN_PASSWORD:-}' ENSURE_ADMIN_EMAIL='${ENSURE_ADMIN_EMAIL:-}' ENSURE_ADMIN_ALSO_EMAIL='${ENSURE_ADMIN_ALSO_EMAIL:-}' bash -s" << 'REMOTE_SCRIPT'
           set -euo pipefail
 
           cd "$DEPLOY_PATH"
-          set -x
 
           if [ ! -f .env ]; then
             echo "ERROR: falta .env en $DEPLOY_PATH (debe existir en el servidor; no se sube por rsync)"
@@ -334,12 +333,12 @@ jobs:
         run: |
           ssh -i ~/.ssh/deploy_key \
             -o BatchMode=yes \
-            -o StrictHostKeyChecking=no \
+            -o StrictHostKeyChecking=accept-new \
             "$SSH_USER@$SSH_HOST" \
             "mkdir -p '$DEPLOY_PATH'"
 
           rsync -az --delete \
-            -e "ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no" \
+            -e "ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
             build/ "$SSH_USER@$SSH_HOST:$DEPLOY_PATH/"
 
           echo "Deploy frontend completado en $DEPLOY_PATH"
