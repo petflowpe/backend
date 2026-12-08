@@ -250,7 +250,7 @@ class PublicBookingController extends Controller
             if (!$client) {
                 $client = Client::create([
                     'company_id' => $companyId,
-                    'client_type' => 'persona',
+                    'client_type' => 'Regular',
                     'tipo_documento' => $clientInput['tipo_documento'],
                     'numero_documento' => $clientInput['numero_documento'],
                     'razon_social' => $clientInput['razon_social'],
@@ -372,7 +372,7 @@ class PublicBookingController extends Controller
                     'appointment_id' => $appointment->id,
                     'status' => $appointment->status,
                     'date' => $appointment->date?->format('Y-m-d'),
-                    'time' => substr((string) $appointment->time, 0, 5),
+                    'time' => $this->formatAppointmentTimeHi($appointment->time),
                     'vehicle_assigned' => $vehicleId !== null,
                 ],
             ], 201);
@@ -445,7 +445,7 @@ class PublicBookingController extends Controller
             ],
             'schedule' => [
                 'date' => $appointment->date?->format('Y-m-d'),
-                'time' => substr((string) $appointment->time, 0, 5),
+                'time' => $this->formatAppointmentTimeHi($appointment->time),
                 'address' => $verified ? $appointment->address : null,
                 'district' => $appointment->district,
             ],
@@ -543,6 +543,20 @@ class PublicBookingController extends Controller
         } while (Appointment::where('tracking_code', $code)->exists());
 
         return $code;
+    }
+
+    private function formatAppointmentTimeHi(mixed $time): string
+    {
+        if ($time instanceof Carbon) {
+            return $time->format('H:i');
+        }
+
+        $raw = trim((string) $time);
+        if (preg_match('/\b(\d{1,2}:\d{2})\b/', $raw, $m)) {
+            return strlen($m[1]) === 4 ? '0' . $m[1] : $m[1];
+        }
+
+        return substr($raw, 0, 5);
     }
 
     private function resolveVehicleId(

@@ -71,7 +71,8 @@ class Appointment extends Model
 
     protected $casts = [
         'date' => 'date',
-        'time' => 'datetime',
+        // `time` se guarda como TIME (H:i:s). No castear a datetime:
+        // Laravel lo convierte a ISO y substr(0,5) termina en "2026-".
         'price' => 'decimal:2',
         'discount' => 'decimal:2',
         'total' => 'decimal:2',

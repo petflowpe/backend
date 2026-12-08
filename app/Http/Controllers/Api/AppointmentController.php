@@ -600,11 +600,18 @@ class AppointmentController extends Controller
 
             $data = $validator->validated();
 
-            // Validar cobertura si cambia vehículo, fecha u hora
+            // Validar cobertura solo si cambia vehículo, fecha u hora (no al solo confirmar/cobrar)
+            $scheduleChanged = array_key_exists('vehicle_id', $data)
+                || array_key_exists('date', $data)
+                || array_key_exists('time', $data);
             $vehicleId = $data['vehicle_id'] ?? $appointment->vehicle_id;
-            $appointmentDate = isset($data['date']) ? Carbon::parse($data['date']) : Carbon::parse($appointment->date);
-            $appointmentTime = $data['time'] ?? $appointment->time;
-            if ($vehicleId) {
+            if ($scheduleChanged && $vehicleId) {
+                $appointmentDate = isset($data['date'])
+                    ? Carbon::parse($data['date'])
+                    : Carbon::parse($appointment->date);
+                $appointmentTime = $this->normalizeAppointmentTimeHi(
+                    $data['time'] ?? $appointment->getRawOriginal('time') ?? $appointment->time
+                );
                 $vehicle = Vehicle::find($vehicleId);
                 if ($vehicle) {
                     $client = $appointment->client ?? Client::find($appointment->client_id);
@@ -614,7 +621,7 @@ class AppointmentController extends Controller
                         $vehicle,
                         $client,
                         $appointmentDate,
-                        is_string($appointmentTime) ? substr($appointmentTime, 0, 5) : (string) $appointmentTime,
+                        $appointmentTime,
                         $appointment->district ?? $client?->distrito
                     );
                     if (!$coverage['covers']) {
@@ -1348,6 +1355,32 @@ class AppointmentController extends Controller
         }
 
         return $rawId;
+    }
+
+    /**
+     * Normaliza hora de cita a H:i. El cast datetime de `time` puede devolver ISO
+     * (p. ej. 2026-12-08T15:00:00.000000Z); un substr(0,5) incorrecto produce "2026-".
+     */
+    private function normalizeAppointmentTimeHi(mixed $time): string
+    {
+        if ($time instanceof Carbon) {
+            return $time->format('H:i');
+        }
+
+        $raw = trim((string) $time);
+        if ($raw === '') {
+            return '00:00';
+        }
+
+        if (preg_match('/\b(\d{1,2}:\d{2})\b/', $raw, $m)) {
+            return strlen($m[1]) === 4 ? '0' . $m[1] : $m[1];
+        }
+
+        try {
+            return Carbon::parse($raw)->format('H:i');
+        } catch (Exception) {
+            return '00:00';
+        }
     }
 
 }

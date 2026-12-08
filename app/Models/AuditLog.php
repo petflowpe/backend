@@ -12,6 +12,7 @@ class AuditLog extends Model
 
     protected $fillable = [
         'user_id',
+        'company_id',
         'action',
         'model_type',
         'model_id',
@@ -34,6 +35,12 @@ class AuditLog extends Model
 
     public function scopeByCompany($query, int $companyId)
     {
-        return $query->whereHas('user', fn ($q) => $q->where('company_id', $companyId));
+        return $query->where(function ($q) use ($companyId) {
+            $q->where('company_id', $companyId)
+                ->orWhere(function ($q2) use ($companyId) {
+                    $q2->whereNull('company_id')
+                        ->whereHas('user', fn ($u) => $u->where('company_id', $companyId));
+                });
+        });
     }
 }

@@ -25,7 +25,22 @@ class VehicleCoverageService
 
     public function normalizeTime(string $time): string
     {
-        return substr($time, 0, 5);
+        $raw = trim($time);
+        if ($raw === '') {
+            return '00:00';
+        }
+
+        // Evitar substr(0,5) sobre ISO datetime ("2026-12-08T10:00:00Z" → "2026-")
+        if (preg_match('/\b(\d{1,2}:\d{2})\b/', $raw, $m)) {
+            $hi = $m[1];
+            return strlen($hi) === 4 ? '0' . $hi : $hi;
+        }
+
+        try {
+            return Carbon::parse($raw)->format('H:i');
+        } catch (\Throwable) {
+            return substr($raw, 0, 5);
+        }
     }
 
     public function hasActiveRules(Vehicle $vehicle): bool
